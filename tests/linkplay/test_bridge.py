@@ -4,6 +4,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
+from async_upnp_client.exceptions import UpnpError
 from linkplay.bridge import (
     LinkPlayBridge,
     LinkPlayDevice,
@@ -17,6 +18,8 @@ from linkplay.consts import (
     EqualizerMode,
     LinkPlayCommand,
     LoopMode,
+    MetaInfo,
+    MetaInfoMetaData,
     MuteMode,
     PlayerAttribute,
     PlayingMode,
@@ -24,6 +27,7 @@ from linkplay.consts import (
 )
 from linkplay.endpoint import LinkPlayApiEndpoint
 from linkplay.manufacturers import MANUFACTURER_WIIM
+from linkplay.upnp import LinkPlayUPnPMetadata
 
 
 def test_device_name():
@@ -48,6 +52,115 @@ async def test_device_update_status():
 
     bridge.json_request.assert_called_once_with(LinkPlayCommand.DEVICE_STATUS)
     assert device.uuid == "1234"
+
+
+async def test_player_update_status_album_art_upnp_fallback():
+    """A device without album art over HTTP falls back to UPnP."""
+    bridge = AsyncMock()
+    bridge.json_request.return_value = {PlayerAttribute.PLAYING_STATUS: "play"}
+    bridge.device.manufacturer = "Arylic"
+    bridge.device.controller = None
+    bridge.endpoint = LinkPlayApiEndpoint(
+        protocol="http", port=80, endpoint="1.2.3.4", session=AsyncMock()
+    )
+    player = LinkPlayPlayer(bridge)
+
+    metadata = LinkPlayUPnPMetadata(album_art_uri="https://art.example/cover.jpg")
+    with patch("linkplay.bridge.LinkPlayUPnP") as upnp_cls:
+        upnp_cls.return_value.async_get_metadata = AsyncMock(return_value=metadata)
+        await player.update_status()
+
+    upnp_cls.assert_called_once()
+    assert player.album_art == "https://art.example/cover.jpg"
+
+
+async def test_player_update_status_no_upnp_when_art_present():
+    """UPnP is not queried when the HTTP API already provides album art."""
+    bridge = AsyncMock()
+    bridge.json_request.side_effect = [
+        {PlayerAttribute.PLAYING_STATUS: "play"},
+        {MetaInfo.METADATA: {MetaInfoMetaData.ALBUM_ART: "http://art/from-wiim.jpg"}},
+    ]
+    bridge.device.manufacturer = MANUFACTURER_WIIM
+    bridge.device.controller = None
+    player = LinkPlayPlayer(bridge)
+
+    with patch("linkplay.bridge.LinkPlayUPnP") as upnp_cls:
+        await player.update_status()
+
+    upnp_cls.assert_not_called()
+    assert player.album_art == "http://art/from-wiim.jpg"
+
+
+@pytest.fixture
+def upnp_player():
+    """A playing player without album art, whose endpoint supports UPnP."""
+    bridge = AsyncMock()
+    bridge.json_request.return_value = {PlayerAttribute.PLAYING_STATUS: "play"}
+    bridge.device.manufacturer = "Arylic"
+    bridge.device.controller = None
+    bridge.endpoint = LinkPlayApiEndpoint(
+        protocol="http", port=80, endpoint="1.2.3.4", session=AsyncMock()
+    )
+    return LinkPlayPlayer(bridge)
+
+
+async def test_player_update_status_upnp_backoff(upnp_player):
+    """A failed UPnP device creation is not retried on the next update."""
+    with patch("linkplay.upnp.UpnpFactory") as factory_cls:
+        create_device = AsyncMock(side_effect=UpnpError())
+        factory_cls.return_value.async_create_device = create_device
+        await upnp_player.update_status()
+        await upnp_player.update_status()
+
+    create_device.assert_awaited_once()
+    assert upnp_player.album_art == ""
+
+
+@pytest.mark.parametrize(
+    ("properties", "expected_calls"),
+    [
+        ({PlayerAttribute.PLAYING_STATUS: "play"}, 1),
+        ({PlayerAttribute.PLAYING_STATUS: "pause"}, 1),
+        ({PlayerAttribute.PLAYING_STATUS: "stop"}, 0),
+        ({PlayerAttribute.PLAYING_STATUS: "load"}, 0),
+        ({PlayerAttribute.PLAYING_STATUS: "none"}, 0),
+        (
+            {
+                PlayerAttribute.PLAYING_STATUS: "play",
+                PlayerAttribute.PLAYBACK_MODE: PlayingMode.FOLLOWER,
+            },
+            0,
+        ),
+    ],
+)
+async def test_player_update_status_upnp_only_when_active(
+    upnp_player, properties, expected_calls
+):
+    """UPnP is only queried when playing or paused, and not as a follower."""
+    upnp_player.bridge.json_request.return_value = properties
+    with patch("linkplay.bridge.LinkPlayUPnP") as upnp_cls:
+        upnp_cls.return_value.async_get_metadata = AsyncMock(return_value=None)
+        await upnp_player.update_status()
+
+    assert upnp_cls.return_value.async_get_metadata.await_count == expected_calls
+
+
+async def test_player_update_status_survives_upnp_exception(upnp_player):
+    """An unexpected UPnP exception does not break the status update."""
+    upnp_player.bridge.device.controller = Mock()
+    upnp_player.previous_playing_mode = PlayingMode.FOLLOWER
+    with patch("linkplay.bridge.LinkPlayUPnP") as upnp_cls:
+        get_metadata = AsyncMock(side_effect=RuntimeError("boom"))
+        upnp_cls.return_value.async_get_metadata = get_metadata
+        await upnp_player.update_status()
+
+    get_metadata.assert_awaited_once()
+    assert upnp_player.status == PlayingStatus.PLAYING
+    assert upnp_player.album_art == ""
+    # The steps after the fallback still run.
+    upnp_player.bridge.device.controller.assert_called_once()
+    assert upnp_player.previous_playing_mode == PlayingMode.IDLE
 
 
 async def test_device_reboot():
