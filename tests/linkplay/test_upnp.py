@@ -1,7 +1,9 @@
 """Test UPnP album art retrieval."""
 
+import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from async_upnp_client.exceptions import UpnpError
 from linkplay.upnp import LinkPlayUPnP, _is_url, _parse_metadata
 
@@ -100,3 +102,39 @@ async def test_async_get_metadata_action_error():
         LinkPlayUPnP, "_async_get_service", AsyncMock(return_value=service)
     ):
         assert await upnp.async_get_metadata() is None
+
+
+@pytest.mark.parametrize("failure", ["unreachable", "no_avtransport"])
+async def test_device_creation_backoff(failure, caplog):
+    """Failures back off exponentially, log once, and reset on success."""
+    caplog.set_level(logging.DEBUG, logger="linkplay")
+    upnp = LinkPlayUPnP("1.2.3.4", session=AsyncMock())
+    bad_device = MagicMock()
+    bad_device.has_service.return_value = False
+    create_device = AsyncMock(return_value=bad_device)
+    if failure == "unreachable":
+        create_device.side_effect = UpnpError()
+
+    with (
+        patch.object(upnp._factory, "async_create_device", create_device),
+        patch("linkplay.upnp.time.monotonic") as monotonic,
+    ):
+        now = 0
+        for attempt, backoff in enumerate((300, 600, 1200, 1800, 1800), start=1):
+            monotonic.return_value = now
+            assert await upnp._async_get_service() is None
+            assert create_device.await_count == attempt
+
+            # Not retried until the backoff period has passed.
+            now += backoff
+            monotonic.return_value = now - 1
+            assert await upnp._async_get_service() is None
+            assert create_device.await_count == attempt
+
+        assert caplog.text.count("UPnP unavailable") == 1
+
+        create_device.side_effect = None
+        create_device.return_value = MagicMock()
+        monotonic.return_value = now
+        assert await upnp._async_get_service() is not None
+        assert upnp._backoff == 0

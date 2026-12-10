@@ -171,8 +171,12 @@ class LinkPlayPlayer:
         # Fall back to UPnP for album art when the HTTP API doesn't provide it
         # (most non-WiiM devices, and some WiiM devices that occasionally omit
         # it). The album art is injected into the existing metainfo structure.
-        if not self.album_art:
-            await self._update_album_art_from_upnp()
+        # This is best effort: a UPnP problem must never break the status update.
+        try:
+            if self._should_query_upnp():
+                await self._update_album_art_from_upnp()
+        except Exception as error:
+            LOGGER.debug("UPnP album art fallback failed: %r", error)
 
         # handle multiroom changes
         if self.bridge.device.controller is not None and (
@@ -187,6 +191,14 @@ class LinkPlayPlayer:
         ):
             self.bridge.device.controller()
         self.previous_playing_mode = self.play_mode
+
+    def _should_query_upnp(self) -> bool:
+        """Return whether album art is missing while this player has active media."""
+        return (
+            self.status in (PlayingStatus.PLAYING, PlayingStatus.PAUSED)
+            and self.play_mode != PlayingMode.FOLLOWER
+            and not self.album_art
+        )
 
     async def _update_album_art_from_upnp(self) -> None:
         """Fetch album art from the UPnP AVTransport service as a fallback."""

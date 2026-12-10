@@ -9,6 +9,7 @@ AVTransport service, which this module retrieves as a fallback.
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass
 from urllib.parse import urlparse
 from xml.etree.ElementTree import Element, ParseError
@@ -25,6 +26,8 @@ from linkplay.consts import LOGGER
 
 UPNP_PORT: int = 49152
 UPNP_TIMEOUT: int = 2
+UPNP_BACKOFF_INITIAL: int = 5 * 60
+UPNP_BACKOFF_MAX: int = 30 * 60
 AVTRANSPORT_SERVICE: str = "urn:schemas-upnp-org:service:AVTransport:1"
 DESCRIPTION_URL: str = "http://{host}:{port}/description.xml"
 
@@ -54,20 +57,41 @@ class LinkPlayUPnP:
             AiohttpSessionRequester(session, timeout=UPNP_TIMEOUT)
         )
         self._device: UpnpDevice | None = None
+        self._backoff: int = 0
+        self._retry_at: float = 0.0
 
     async def _async_get_service(self) -> UpnpService | None:
-        """Return the AVTransport service, creating the device once."""
+        """Return the AVTransport service, creating the device once.
+
+        When the device is unreachable or has no AVTransport service, further
+        attempts are skipped until an exponential backoff period has passed.
+        """
         if self._device is None:
-            url = DESCRIPTION_URL.format(host=self._host, port=UPNP_PORT)
-            try:
-                self._device = await self._factory.async_create_device(url)
-            except (UpnpError, ClientError, asyncio.TimeoutError) as error:
-                LOGGER.debug("Failed to reach %s over UPnP: %s", self._host, error)
+            if self._backoff and time.monotonic() < self._retry_at:
                 return None
 
-        if not self._device.has_service(AVTRANSPORT_SERVICE):
-            return None
+            url = DESCRIPTION_URL.format(host=self._host, port=UPNP_PORT)
+            try:
+                device = await self._factory.async_create_device(url)
+            except Exception as error:
+                self._back_off(repr(error))
+                return None
+
+            if not device.has_service(AVTRANSPORT_SERVICE):
+                self._back_off("no AVTransport service")
+                return None
+
+            self._device = device
+            self._backoff = 0
+
         return self._device.service(AVTRANSPORT_SERVICE)
+
+    def _back_off(self, reason: str) -> None:
+        """Postpone the next attempt, logging only the first failure in a row."""
+        if not self._backoff:
+            LOGGER.debug("UPnP unavailable for %s, backing off: %s", self._host, reason)
+        self._backoff = min(self._backoff * 2 or UPNP_BACKOFF_INITIAL, UPNP_BACKOFF_MAX)
+        self._retry_at = time.monotonic() + self._backoff
 
     async def async_get_metadata(self) -> LinkPlayUPnPMetadata | None:
         """Return the current media metadata, or None if unavailable."""

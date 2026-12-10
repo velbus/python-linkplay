@@ -4,6 +4,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
+from async_upnp_client.exceptions import UpnpError
 from linkplay.bridge import (
     LinkPlayBridge,
     LinkPlayDevice,
@@ -89,6 +90,77 @@ async def test_player_update_status_no_upnp_when_art_present():
 
     upnp_cls.assert_not_called()
     assert player.album_art == "http://art/from-wiim.jpg"
+
+
+@pytest.fixture
+def upnp_player():
+    """A playing player without album art, whose endpoint supports UPnP."""
+    bridge = AsyncMock()
+    bridge.json_request.return_value = {PlayerAttribute.PLAYING_STATUS: "play"}
+    bridge.device.manufacturer = "Arylic"
+    bridge.device.controller = None
+    bridge.endpoint = LinkPlayApiEndpoint(
+        protocol="http", port=80, endpoint="1.2.3.4", session=AsyncMock()
+    )
+    return LinkPlayPlayer(bridge)
+
+
+async def test_player_update_status_upnp_backoff(upnp_player):
+    """A failed UPnP device creation is not retried on the next update."""
+    with patch("linkplay.upnp.UpnpFactory") as factory_cls:
+        create_device = AsyncMock(side_effect=UpnpError())
+        factory_cls.return_value.async_create_device = create_device
+        await upnp_player.update_status()
+        await upnp_player.update_status()
+
+    create_device.assert_awaited_once()
+    assert upnp_player.album_art == ""
+
+
+@pytest.mark.parametrize(
+    ("properties", "expected_calls"),
+    [
+        ({PlayerAttribute.PLAYING_STATUS: "play"}, 1),
+        ({PlayerAttribute.PLAYING_STATUS: "pause"}, 1),
+        ({PlayerAttribute.PLAYING_STATUS: "stop"}, 0),
+        ({PlayerAttribute.PLAYING_STATUS: "load"}, 0),
+        ({PlayerAttribute.PLAYING_STATUS: "none"}, 0),
+        (
+            {
+                PlayerAttribute.PLAYING_STATUS: "play",
+                PlayerAttribute.PLAYBACK_MODE: PlayingMode.FOLLOWER,
+            },
+            0,
+        ),
+    ],
+)
+async def test_player_update_status_upnp_only_when_active(
+    upnp_player, properties, expected_calls
+):
+    """UPnP is only queried when playing or paused, and not as a follower."""
+    upnp_player.bridge.json_request.return_value = properties
+    with patch("linkplay.bridge.LinkPlayUPnP") as upnp_cls:
+        upnp_cls.return_value.async_get_metadata = AsyncMock(return_value=None)
+        await upnp_player.update_status()
+
+    assert upnp_cls.return_value.async_get_metadata.await_count == expected_calls
+
+
+async def test_player_update_status_survives_upnp_exception(upnp_player):
+    """An unexpected UPnP exception does not break the status update."""
+    upnp_player.bridge.device.controller = Mock()
+    upnp_player.previous_playing_mode = PlayingMode.FOLLOWER
+    with patch("linkplay.bridge.LinkPlayUPnP") as upnp_cls:
+        get_metadata = AsyncMock(side_effect=RuntimeError("boom"))
+        upnp_cls.return_value.async_get_metadata = get_metadata
+        await upnp_player.update_status()
+
+    get_metadata.assert_awaited_once()
+    assert upnp_player.status == PlayingStatus.PLAYING
+    assert upnp_player.album_art == ""
+    # The steps after the fallback still run.
+    upnp_player.bridge.device.controller.assert_called_once()
+    assert upnp_player.previous_playing_mode == PlayingMode.IDLE
 
 
 async def test_device_reboot():
@@ -527,8 +599,6 @@ async def test_multiroom_set_volume_raises_value_error(volume: int):
 def mock_bridge():
     bridge = Mock(spec=LinkPlayBridge)
     bridge.device = Mock(spec=LinkPlayDevice)
-    # A non-LinkPlayApiEndpoint keeps update_status from attempting a UPnP call.
-    bridge.endpoint = Mock()
     return bridge
 
 
@@ -635,11 +705,8 @@ async def test_meta_info_failed_handling():
         # Create a LinkPlayPlayer instance with the mocked bridge
         player = LinkPlayPlayer(mock_bridge)
 
-        # Simulate the META_INFO request and exception handling. Patch UPnP as
-        # the empty album art would otherwise trigger the UPnP fallback.
-        with patch("linkplay.bridge.LinkPlayUPnP") as mock_upnp:
-            mock_upnp.return_value.async_get_metadata = AsyncMock(return_value=None)
-            await player.update_status()
+        # Simulate the META_INFO request and exception handling
+        await player.update_status()
 
         # Verify that metainfo is set to an empty dictionary after the exception
         assert player.metainfo == {}
