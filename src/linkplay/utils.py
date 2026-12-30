@@ -9,7 +9,6 @@ from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 
 import aiofiles
-import async_timeout
 from aiohttp import ClientError, ClientSession, ClientTimeout, TCPConnector
 from appdirs import AppDirs
 from deprecated import deprecated
@@ -48,7 +47,7 @@ async def session_call_api(endpoint: str, session: ClientSession, command: str) 
     url = API_ENDPOINT.format(endpoint, command)
 
     try:
-        async with async_timeout.timeout(API_TIMEOUT):
+        async with asyncio.timeout(API_TIMEOUT):
             response = await session.get(url)
             if response.status != HTTPStatus.OK:
                 raise LinkPlayRequestException(
@@ -122,7 +121,7 @@ async def call_tcpuart(
     payload_command_header: str = " 00 00 00 c1 02 00 00 00 00 00 00 00 00 00 00 "
     payload_command_content: str = " ".join(hex(ord(c))[2:] for c in cmd)
 
-    async with async_timeout.timeout(API_TIMEOUT):
+    async with asyncio.timeout(API_TIMEOUT):
         writer.write(
             bytes.fromhex(
                 payload_header
